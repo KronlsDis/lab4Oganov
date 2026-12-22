@@ -1,92 +1,36 @@
-from os import getenv
-from pathlib import Path
-
 from mpi4py import MPI
-from numpy import empty, zeros, array, int32, float64, dot, loadtxt
+import numpy as np
+from sequential import parse_args, read_data, max_time, check_result, print_result
+from parallel_scatterv import auxiliary_arrays_determination, distribute_matrix
 
-comm = MPI.COMM_WORLD
-rank = comm.Get_rank()
-numprocs = comm.Get_size()
 
-if rank == 0:
-    start_time = MPI.Wtime()
-    data_dir = Path(getenv("LAB4_DATA_DIR", Path(__file__).resolve().parents[2] / "lab2Oganov/data"))
-    with (data_dir / "in.dat").open() as dimensions:
-        N = int32(int(dimensions.readline()))
-        M = int32(int(dimensions.readline()))
-else:
-    N = array(0, dtype=int32)
+def main():
+    args = parse_args()
+    comm = MPI.COMM_WORLD
+    rank, numprocs = comm.Get_rank(), comm.Get_size()
+    A, b, x, M, N = read_data(comm, args.data)
+    rcounts, displs = auxiliary_arrays_determination(M, numprocs)
+    #Транспонированная матрица: A.T @ b, вектор b имеет длину M.
+    expected = np.dot(A.T, b) if rank == 0 else None
+    times, errors = [], []
+    for _ in range(args.repeats):
+        comm.Barrier()
+        start = MPI.Wtime()
+        A_part = distribute_matrix(comm, A, N, rcounts, displs)
+        b_part = np.empty(int(rcounts[rank]), dtype=np.float64)
+        send = [b, rcounts, displs, MPI.DOUBLE] if rank == 0 else None
+        comm.Scatterv(send, [b_part, MPI.DOUBLE], root=0)
 
-comm.Bcast([N, MPI.INT], root=0)
+        result_temp = np.dot(A_part.T, b_part)
+        result = np.empty(N, dtype=np.float64)
+        comm.Reduce([result_temp, MPI.DOUBLE], [result, MPI.DOUBLE],
+                    op=MPI.SUM, root=0)
 
-if rank == 0:
-    A = loadtxt(data_dir / "AData.dat").reshape(M, N)
-    x = loadtxt(data_dir / "xData.dat").reshape(M)
+        times.append(max_time(comm, start))
+        errors.append(check_result(comm, result, expected))
+        del A_part, b_part
+    print_result(comm, "transpose", M, N, times, errors)
 
-    ave, res = divmod(M, numprocs - 1)
 
-    rcounts = zeros(numprocs, dtype=int32)
-    displs = zeros(numprocs, dtype=int32)
-
-    for k in range(1, numprocs):
-        if k <= res:
-            rcounts[k] = ave + 1
-        else:
-            rcounts[k] = ave
-
-        if k > 0:
-            displs[k] = displs[k - 1] + rcounts[k - 1]
-
-    sendA = rcounts * N
-    displsA = displs * N
-else:
-    A = None
-    x = None
-    rcounts = None
-    displs = None
-    sendA = None
-    displsA = None
-
-M_part = array(0, dtype=int32)
-comm.Scatter([rcounts, MPI.INT], [M_part, MPI.INT], root=0)
-
-A_part = empty((M_part, N), dtype=float64)
-comm.Scatterv([A, sendA, displsA, MPI.DOUBLE], [A_part, MPI.DOUBLE], root=0)
-
-x_part = empty(M_part, dtype=float64)
-comm.Scatterv([x, rcounts, displs, MPI.DOUBLE], [x_part, MPI.DOUBLE], root=0)
-
-b_temp = dot(A_part.T, x_part)
-
-if rank == 0:
-    b = empty(N, dtype=float64)
-else:
-    b = None
-
-comm.Reduce([b_temp, MPI.DOUBLE], [b, MPI.DOUBLE], op = MPI.SUM, root=0)
-
-if rank == 0:
-    elapsed_time = MPI.Wtime() - start_time
-    sequential_start = MPI.Wtime()
-    b_seq = dot(A.T, x)
-    sequential_elapsed = MPI.Wtime() - sequential_start
-
-    print(
-        "Параллельный результат: ["
-        + " ".join(format(v, ".17g") for v in b)
-        + "]"
-    )
-
-    print(
-        "Последовательный результат: ["
-        + " ".join(format(v, ".17g") for v in b_seq)
-        + "]"
-    )
-
-    if all(abs(b - b_seq) < 1e-10):
-        print("Проверка пройдена: результаты совпадают.")
-    else:
-        print("Ошибка: результаты не совпадают.")
-
-    print(f"Время выполнения: {elapsed_time:.9f} секунд")
-    print(f"Время последовательного выполнения: {sequential_elapsed:.9f} секунд")
+if __name__ == "__main__":
+    main()

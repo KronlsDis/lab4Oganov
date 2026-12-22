@@ -1,146 +1,83 @@
-#!/usr/bin/env python3
-"""
-Параллельная версия умножения матрицы на вектор с использованием Scatterv/Gatherv.
-Основана на лекционном материале (стр. 13-17).
-"""
 from mpi4py import MPI
 import numpy as np
-from os import getenv
-from pathlib import Path
+from sequential import parse_args, read_data, max_time, check_result, print_result
 
-DATA_DIR = Path(getenv("LAB4_DATA_DIR", Path(__file__).resolve().parents[2] / "lab1-oganov/lab1Oganov/data"))
-
-def read_params(filename=DATA_DIR / "in.dat"):
-
-    textStream = open(filename, 'r')
-    N = int(textStream.readline())
-    M = int(textStream.readline())
-    textStream.close()
-
-    return N, M
 
 def auxiliary_arrays_determination(M, numprocs):
+    rcounts = np.zeros(numprocs, dtype=np.int32)
+    displs = np.zeros(numprocs, dtype=np.int32)
+    if numprocs == 1:
+        rcounts[0] = M
+        return rcounts, displs
 
     ave, res = divmod(M, numprocs - 1)
-    rcounts = np.empty(numprocs, dtype=np.int32)
-    displs = np.empty(numprocs, dtype=np.int32)
-
-    rcounts[0] = 0
-    displs[0] = 0
-
     for k in range(1, numprocs):
-
         if k <= res:
             rcounts[k] = ave + 1
         else:
             rcounts[k] = ave
-
         displs[k] = displs[k - 1] + rcounts[k - 1]
-
     return rcounts, displs
 
-def main():
 
-    comm = MPI.COMM_WORLD
+def distribute_matrix(comm, A, N, rcounts, displs):
     rank = comm.Get_rank()
     numprocs = comm.Get_size()
+    if numprocs == 1:
+        return A
 
-    if numprocs < 2:
+    A_part = np.empty((int(rcounts[rank]), N), dtype=np.float64)
+    #Ограничиваем временный буфер около 64 МБ
+    #Это также предотвращает переполнение смещений Scatterv на больших A
+    rows_per_block = max(1, 8000000 // (N * numprocs))
+    for offset in range(0, int(rcounts.max()), rows_per_block):
+        counts = np.zeros(numprocs, dtype=np.int32)
+        shifts = np.zeros(numprocs, dtype=np.int32)
+        for k in range(numprocs):
+            counts[k] = min(rows_per_block, max(0, int(rcounts[k]) - offset))
+            if k > 0:
+                shifts[k] = shifts[k - 1] + counts[k - 1]
+
+        send = None
         if rank == 0:
-            print("Для запуска необходимо не менее 2 процессов.")
-        return
+            A_temp = np.empty((int(sum(counts)), N), dtype=np.float64)
+            for k in range(numprocs):
+                length = int(counts[k])
+                if length > 0:
+                    begin = int(displs[k]) + offset
+                    shift = int(shifts[k])
+                    A_temp[shift:shift + length] = A[begin:begin + length]
+            send = [A_temp, counts * N, shifts * N, MPI.DOUBLE]
 
-    #Чтение параметров
-    if rank == 0:
-        start_time = MPI.Wtime()
-        
-        N, M = read_params()
-    else:
-        N = 0
-        M = 0
+        recv = A_part[offset:offset + int(counts[rank])]
+        comm.Scatterv(send, [recv, MPI.DOUBLE], root=0)
+    return A_part
 
-    #Рассылка параметров
-    N = comm.bcast(N, root=0)
-    M = comm.bcast(M, root=0)
 
-    rcounts, displs = auxiliary_arrays_determination(
-        M, numprocs
-    )
+def main():
+    args = parse_args()
+    comm = MPI.COMM_WORLD
+    rank, numprocs = comm.Get_rank(), comm.Get_size()
+    A, b, x, M, N = read_data(comm, args.data)
+    rcounts, displs = auxiliary_arrays_determination(M, numprocs)
+    if rank != 0:
+        x = np.empty(N, dtype=np.float64)
 
-    M_part = rcounts[rank]
+    times, errors = [], []
+    for _ in range(args.repeats):
+        comm.Barrier()
+        start = MPI.Wtime()
+        A_part = distribute_matrix(comm, A, N, rcounts, displs)
+        comm.Bcast([x, MPI.DOUBLE], root=0)
+        b_part = np.dot(A_part, x)
+        result = np.empty(M, dtype=np.float64) if rank == 0 else None
+        recv = [result, rcounts, displs, MPI.DOUBLE] if rank == 0 else None
+        comm.Gatherv([b_part, MPI.DOUBLE], recv, root=0)
+        times.append(max_time(comm, start))
+        errors.append(check_result(comm, result, b))
+        del A_part, b_part, result
+    print_result(comm, "scatterv", M, N, times, errors)
 
-    A_part = np.empty((M_part, N), dtype=np.float64)
-
-    #Распределение матрицы
-    if rank == 0:
-        A = np.empty((M, N), dtype=np.float64)
-
-        textStream = open(DATA_DIR / "AData.dat", 'r')
-
-        for j in range(M):
-            for i in range(N):
-                A[j, i] = float(textStream.readline())
-
-        textStream.close()
-
-        sendcounts = rcounts * N
-        senddispls = displs * N
-
-        comm.Scatterv([A, sendcounts, senddispls, MPI.DOUBLE],[A_part, M_part * N, MPI.DOUBLE],root=0)
-
-    else:
-        comm.Scatterv(None,[A_part, M_part * N, MPI.DOUBLE],root=0)
-
-    x = np.empty(N, dtype=np.float64)
-
-    if rank == 0:
-
-        textStream = open(DATA_DIR / "xData.dat", 'r')
-
-        for i in range(N):
-            x[i] = float(textStream.readline())
-
-        textStream.close()
-
-    comm.Bcast([x, N, MPI.DOUBLE], root=0)
-
-    #Локальное вычисление
-    b_part = np.dot(A_part, x)
-
-    #Сбор результатов
-    if rank == 0:
-        b = np.empty(M, dtype=np.float64)
-        recvbuf = [b, rcounts, displs, MPI.DOUBLE]
-    else:
-        b = None
-        recvbuf = None
-
-    comm.Gatherv([b_part, M_part, MPI.DOUBLE],recvbuf,root=0)
-
-    #Запись результата
-    if rank == 0:
-
-        textStream = open("Results_parallel.dat", 'w')
-
-        for j in range(M):
-            print(b[j], file=textStream)
-
-        textStream.close()
-
-        elapsed_time = MPI.Wtime() - start_time
-
-        print("Result:")
-        print(b)
-        print(f"Execution time: {elapsed_time:.4f} seconds")
-    
-    # TODO: Реализуйте:
-    # 1. Чтение параметров на процессе 0
-    # 2. Рассылку параметров через Bcast
-    # 3. Распределение матрицы через Scatterv
-    # 4. Распределение вектора через Bcast
-    # 5. Локальное вычисление
-    # 6. Сбор результатов через Gathervs
-    # 7. Запись результата
 
 if __name__ == "__main__":
     main()
