@@ -1,0 +1,6 @@
+__pycache__/
+.venv/
+data_local/
+data_full/
+Results_parallel.dat
+Results_sequential.dat
