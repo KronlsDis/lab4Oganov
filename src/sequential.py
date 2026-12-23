@@ -19,7 +19,6 @@ def read_data(comm, path):
     rank = comm.Get_rank()
     A = b = x = None
     dims = np.empty(2, dtype=np.int32)
-    error = None
     if rank == 0:
         try:
             with (path / "in.dat").open() as file:
@@ -33,13 +32,12 @@ def read_data(comm, path):
                 raise ValueError("Требуются массивы float64")
             dims[:] = M, N
         except (OSError, ValueError) as exc:
-            error = str(exc)
-    #Строку с сообщением об ошибке передаём как объект Python.
-    error = comm.bcast(error, root=0)
-    if error is not None:
-        raise SystemExit(error)
+            print("Ошибка чтения данных:", exc, flush=True)
+            dims.fill(0)
     comm.Bcast([dims, MPI.INT], root=0)
     M, N = map(int, dims)
+    if N <= 0 or M <= 0:
+        raise SystemExit("Проверьте входные данные")
     return A, b, x, M, N
 
 

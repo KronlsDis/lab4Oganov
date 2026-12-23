@@ -23,37 +23,40 @@ def run(script, processes, arguments, launcher="mpiexec"):
 
 def save_results(rows, directory, name):
     directory.mkdir(parents=True, exist_ok=True)
-    sequential_time = next(row["seconds"] for row in rows
-                           if row["method"] == "sequential")
-    for method in dict.fromkeys(row["method"] for row in rows):
-        #Для двух версий Ax используется одна последовательная программа
-        if method in ("send_recv", "scatterv"):
-            baseline = sequential_time
-        else:
-            baseline = next(row["seconds"] for row in rows
-                            if row["method"] == method and row["processes"] == 1)
-        for row in rows:
-            if row["method"] == method:
-                row["speedup"] = baseline / row["seconds"]
-                row["efficiency"] = row["speedup"] / row["processes"]
+    # Для двух вариантов Ax и прогонки берём отдельный последовательный расчёт.
+    baseline = {}
+    for row in rows:
+        if row["processes"] == 1:
+            baseline[row["method"]] = row["seconds"]
+    for row in rows:
+        method = row["method"]
+        if method in ("send_recv", "scatterv", "parallel", "optimized"):
+            method = "sequential"
+        row["speedup"] = baseline[method] / row["seconds"]
+        row["efficiency"] = row["speedup"] / row["processes"]
 
     with (directory / f"{name}.csv").open("w", newline="", encoding="utf-8") as file:
         writer = csv.DictWriter(file, fieldnames=list(rows[0]))
         writer.writeheader()
         writer.writerows(rows)
 
+    rows.sort(key=lambda row: row["processes"])
     for field, ylabel in (("seconds", "Время, с"), ("speedup", "Ускорение"),
                           ("efficiency", "Эффективность")):
         fig, ax = plt.subplots(figsize=(8, 4))
-        for method in dict.fromkeys(row["method"] for row in rows):
-            part = sorted((r for r in rows if r["method"] == method),
-                          key=lambda r: r["processes"])
-            ax.plot([row["processes"] for row in part],
-                    [row[field] for row in part], "o-", label=method)
+        for method in baseline:
+            processes, values = [], []
+            for row in rows:
+                if row["method"] == method:
+                    processes.append(row["processes"])
+                    values.append(row[field])
+            ax.plot(processes, values, "o-", label=method)
         ax.set_xticks(sorted({row["processes"] for row in rows}))
         ax.set_xlabel("Число процессов")
         ax.set_ylabel(ylabel)
         ax.set_title(f"{name}: {rows[0]['M']} × {rows[0]['N']}")
+        if field == "seconds" and max(row[field] for row in rows) > 100*min(row[field] for row in rows):
+            ax.set_yscale("log")
         ax.grid()
         ax.legend()
         fig.tight_layout()
